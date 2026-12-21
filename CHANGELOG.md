@@ -18,3 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   entry reporting, and read-error collection.
 - Deterministic slug generation, naming-template rendering, and numbered
   collision names.
+- Deterministic classifier with explicit rules, active-project routing,
+  confidence scoring, ambiguity handling, and human-readable reasons.
+- Dry-run planner with project folder overrides, review-mode handling, and
+  destination collision numbering.
+- `putaway scan` CLI command with text and JSON dry-run output.

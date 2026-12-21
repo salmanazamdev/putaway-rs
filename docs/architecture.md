@@ -93,8 +93,8 @@ paths or one operating system's directory layout.
 
 ## Milestones
 
-1. **Dry-run engine:** config, scanner, classifier, naming, planner, and CLI
-   scan output. Moves nothing.
+1. **Dry-run engine (implemented):** config, scanner, classifier, naming,
+   planner, and CLI scan output. Moves nothing.
 2. **Safe execution:** apply without overwriting, history, duplicate handling,
    and undo.
 3. **Watcher and review:** stable-file detection, active-project switching,
