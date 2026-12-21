@@ -15,20 +15,25 @@ use putaway::history::{
 };
 use putaway::planner::{Plan, PlanStatus, build_plan};
 use putaway::scanner::scan_configured_folders;
+use putaway::state::{AppState, apply_state_to_config, default_state_path, load_state, save_state};
 
 const HELP: &str = "\
 Putaway — Files in. Projects sorted. No AI required.
 
 Usage:
-  putaway scan [--config <path>] [--date YYYY-MM-DD] [--json]
-  putaway apply [--config <path>] [--date YYYY-MM-DD] [--history <path>]
-                [--include-review] [--yes]
+  putaway project [list|current] [--config <path>] [--state <path>]
+  putaway project use <project-id> [--config <path>] [--state <path>]
+  putaway project clear [--config <path>] [--state <path>]
+  putaway scan [--config <path>] [--state <path>] [--date YYYY-MM-DD] [--json]
+  putaway apply [--config <path>] [--state <path>] [--date YYYY-MM-DD]
+                [--history <path>] [--include-review] [--yes]
   putaway history [--history <path>]
   putaway undo [--history <path>] [--yes]
   putaway --help
   putaway --version
 
 Commands:
+  project  List projects or switch the active project.
   scan     Scan watched folders and print a dry-run plan. Moves nothing.
   apply    Show the plan, ask for confirmation, then move approved files.
   history  Show recorded batches.
@@ -38,6 +43,7 @@ Options:
   --config <path>    Configuration file (default: putaway.toml)
   --date <date>      Date used in generated names (default: today, UTC)
   --history <path>   History file (default: platform app-data folder)
+  --state <path>     State file (default: platform app-data folder)
   --include-review   Also apply review items with proposed destinations
   --json             Print the dry-run plan as JSON (scan only)
   --yes              Skip the confirmation prompt
@@ -47,6 +53,7 @@ Options:
 enum Command {
     Help,
     Version,
+    Project(ProjectOptions),
     Scan(ScanOptions),
     Apply(ApplyCommandOptions),
     History(HistoryOptions),
@@ -54,8 +61,24 @@ enum Command {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum ProjectAction {
+    List,
+    Current,
+    Use(String),
+    Clear,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ProjectOptions {
+    action: ProjectAction,
+    config_path: PathBuf,
+    state_path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct ScanOptions {
     config_path: PathBuf,
+    state_path: PathBuf,
     date: Option<String>,
     json: bool,
 }
@@ -63,6 +86,7 @@ struct ScanOptions {
 #[derive(Debug, PartialEq, Eq)]
 struct ApplyCommandOptions {
     config_path: PathBuf,
+    state_path: PathBuf,
     date: Option<String>,
     history_path: PathBuf,
     include_review: bool,
@@ -97,6 +121,7 @@ fn run(args: &[String]) -> Result<String, String> {
     match parse_args(args)? {
         Command::Help => Ok(HELP.to_owned()),
         Command::Version => Ok(format!("putaway {}\n", env!("CARGO_PKG_VERSION"))),
+        Command::Project(options) => run_project(&options),
         Command::Scan(options) => run_scan(&options),
         Command::Apply(options) => run_apply(&options),
         Command::History(options) => run_history(&options),
@@ -109,6 +134,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         [] => Ok(Command::Help),
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => Ok(Command::Help),
         [flag] if matches!(flag.as_str(), "--version" | "-V" | "version") => Ok(Command::Version),
+        [command, rest @ ..] if command == "project" => {
+            parse_project_options(rest).map(Command::Project)
+        }
         [command, rest @ ..] if command == "scan" => parse_scan_options(rest).map(Command::Scan),
         [command, rest @ ..] if command == "apply" => parse_apply_options(rest).map(Command::Apply),
         [command, rest @ ..] if command == "history" => {
@@ -119,9 +147,59 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     }
 }
 
+fn parse_project_options(args: &[String]) -> Result<ProjectOptions, String> {
+    let mut action = ProjectAction::List;
+    let mut config_path = PathBuf::from("putaway.toml");
+    let mut state_path = default_state_path();
+    let mut index = 0;
+    let mut action_seen = false;
+
+    while index < args.len() {
+        match args[index].as_str() {
+            "list" if !action_seen => {
+                action = ProjectAction::List;
+                action_seen = true;
+            }
+            "current" if !action_seen => {
+                action = ProjectAction::Current;
+                action_seen = true;
+            }
+            "clear" if !action_seen => {
+                action = ProjectAction::Clear;
+                action_seen = true;
+            }
+            "use" if !action_seen => {
+                let project_id = next_value(args, &mut index, "project use")?.to_owned();
+                action = ProjectAction::Use(project_id);
+                action_seen = true;
+            }
+            "--config" => {
+                config_path = PathBuf::from(next_value(args, &mut index, "--config")?);
+            }
+            "--state" => {
+                state_path = PathBuf::from(next_value(args, &mut index, "--state")?);
+            }
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => {
+                return Err(format!(
+                    "unknown project option or action: {unknown}\n\n{HELP}"
+                ));
+            }
+        }
+        index += 1;
+    }
+
+    Ok(ProjectOptions {
+        action,
+        config_path,
+        state_path,
+    })
+}
+
 fn parse_scan_options(args: &[String]) -> Result<ScanOptions, String> {
     let mut options = ScanOptions {
         config_path: PathBuf::from("putaway.toml"),
+        state_path: default_state_path(),
         date: None,
         json: false,
     };
@@ -143,6 +221,9 @@ fn parse_scan_options(args: &[String]) -> Result<ScanOptions, String> {
                     .ok_or_else(|| "--date requires YYYY-MM-DD".to_owned())?;
                 options.date = Some(value.clone());
             }
+            "--state" => {
+                options.state_path = PathBuf::from(next_value(args, &mut index, "--state")?);
+            }
             "--json" => options.json = true,
             "--help" | "-h" => return Err(HELP.to_owned()),
             unknown => return Err(format!("unknown scan option: {unknown}\n\n{HELP}")),
@@ -156,6 +237,7 @@ fn parse_scan_options(args: &[String]) -> Result<ScanOptions, String> {
 fn parse_apply_options(args: &[String]) -> Result<ApplyCommandOptions, String> {
     let mut options = ApplyCommandOptions {
         config_path: PathBuf::from("putaway.toml"),
+        state_path: default_state_path(),
         date: None,
         history_path: default_history_path(),
         include_review: false,
@@ -168,6 +250,9 @@ fn parse_apply_options(args: &[String]) -> Result<ApplyCommandOptions, String> {
                 options.config_path = PathBuf::from(next_value(args, &mut index, "--config")?);
             }
             "--date" => options.date = Some(next_value(args, &mut index, "--date")?.to_owned()),
+            "--state" => {
+                options.state_path = PathBuf::from(next_value(args, &mut index, "--state")?);
+            }
             "--history" => {
                 options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
             }
@@ -226,11 +311,25 @@ fn next_value<'a>(args: &'a [String], index: &mut usize, option: &str) -> Result
         .ok_or_else(|| format!("{option} requires a value"))
 }
 
-fn load_plan(config_path: &std::path::Path, date: Option<&str>) -> Result<Plan, String> {
+fn load_config(
+    config_path: &std::path::Path,
+    state_path: &std::path::Path,
+) -> Result<(Config, AppState), String> {
     let config_text = fs::read_to_string(config_path)
         .map_err(|error| format!("could not read config {}: {error}", config_path.display()))?;
-    let config = Config::from_toml_str(&config_text).map_err(|error| error.to_string())?;
+    let mut config = Config::from_toml_str(&config_text).map_err(|error| error.to_string())?;
     config.validate().map_err(|error| error.to_string())?;
+    let state = load_state(state_path).map_err(|error| error.to_string())?;
+    apply_state_to_config(&mut config, &state).map_err(|error| error.to_string())?;
+    Ok((config, state))
+}
+
+fn load_plan(
+    config_path: &std::path::Path,
+    state_path: &std::path::Path,
+    date: Option<&str>,
+) -> Result<Plan, String> {
+    let (config, _state) = load_config(config_path, state_path)?;
     let scan = scan_configured_folders(&config);
     let date = date.map_or_else(today_utc, str::to_owned);
     build_plan(&config, &scan, &date).map_err(|error| error.to_string())
@@ -248,8 +347,94 @@ fn confirm(prompt: &str) -> Result<bool, String> {
     Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
+fn run_project(options: &ProjectOptions) -> Result<String, String> {
+    let config_text = fs::read_to_string(&options.config_path).map_err(|error| {
+        format!(
+            "could not read config {}: {error}",
+            options.config_path.display()
+        )
+    })?;
+    let config = Config::from_toml_str(&config_text).map_err(|error| error.to_string())?;
+    config.validate().map_err(|error| error.to_string())?;
+    let mut state = load_state(&options.state_path).map_err(|error| error.to_string())?;
+
+    match &options.action {
+        ProjectAction::Use(project_id) => {
+            let project = config.project(project_id).ok_or_else(|| {
+                let available = config
+                    .projects
+                    .iter()
+                    .map(|project| project.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("unknown project '{project_id}'. Available projects: {available}")
+            })?;
+            state.active_project = Some(project.id.clone());
+            save_state(&options.state_path, &state).map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Active project: {} ({})\nState: {}\n",
+                project.name,
+                project.id,
+                options.state_path.display()
+            ))
+        }
+        ProjectAction::Clear => {
+            state.active_project = None;
+            save_state(&options.state_path, &state).map_err(|error| error.to_string())?;
+            Ok(match &config.active_project {
+                Some(project_id) => format!(
+                    "Cleared saved active project. Configuration active project is now used: {project_id}\n"
+                ),
+                None => {
+                    "Cleared saved active project. No active project is configured.\n".to_owned()
+                }
+            })
+        }
+        ProjectAction::Current => {
+            let mut effective = config.clone();
+            apply_state_to_config(&mut effective, &state).map_err(|error| error.to_string())?;
+            Ok(match effective.active_project {
+                Some(project_id) => {
+                    let source = if state.active_project.is_some() {
+                        "saved state"
+                    } else {
+                        "configuration"
+                    };
+                    format!("Active project: {project_id} ({source})\n")
+                }
+                None => "No active project.\n".to_owned(),
+            })
+        }
+        ProjectAction::List => {
+            let mut effective = config.clone();
+            apply_state_to_config(&mut effective, &state).map_err(|error| error.to_string())?;
+            let mut output = String::new();
+            for project in &config.projects {
+                let marker = if effective.active_project.as_deref() == Some(project.id.as_str()) {
+                    "*"
+                } else {
+                    " "
+                };
+                let _ = writeln!(
+                    output,
+                    "{marker} {}  {}  {}",
+                    project.id,
+                    project.name,
+                    project.root.display()
+                );
+            }
+            output.push_str("\nSwitch with: putaway project use <project-id>\n");
+            Ok(output)
+        }
+    }
+}
+
 fn run_apply(options: &ApplyCommandOptions) -> Result<String, String> {
-    let plan = load_plan(&options.config_path, options.date.as_deref())?;
+    let plan = load_plan(
+        &options.config_path,
+        &options.state_path,
+        options.date.as_deref(),
+    )?;
     print!("{}", plan_to_text(&plan));
     let apply_options = ApplyOptions {
         include_review: options.include_review,
@@ -338,7 +523,11 @@ fn run_undo(options: &UndoOptions) -> Result<String, String> {
 }
 
 fn run_scan(options: &ScanOptions) -> Result<String, String> {
-    let plan = load_plan(&options.config_path, options.date.as_deref())?;
+    let plan = load_plan(
+        &options.config_path,
+        &options.state_path,
+        options.date.as_deref(),
+    )?;
     if options.json {
         Ok(plan_to_json(&plan))
     } else {
@@ -535,7 +724,11 @@ fn date_from_days(days_since_epoch: u64) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Command, ScanOptions, date_from_days, json_string, parse_args};
+    use super::{
+        Command, ProjectAction, ProjectOptions, ScanOptions, date_from_days, json_string,
+        parse_args,
+    };
+    use putaway::state::default_state_path;
 
     #[test]
     fn parses_scan_options() {
@@ -550,8 +743,27 @@ mod tests {
             ]),
             Ok(Command::Scan(ScanOptions {
                 config_path: PathBuf::from("example.toml"),
+                state_path: default_state_path(),
                 date: Some("2026-12-21".to_owned()),
                 json: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_project_use() {
+        assert_eq!(
+            parse_args(&[
+                "project".to_owned(),
+                "use".to_owned(),
+                "video-project".to_owned(),
+                "--state".to_owned(),
+                "state.json".to_owned(),
+            ]),
+            Ok(Command::Project(ProjectOptions {
+                action: ProjectAction::Use("video-project".to_owned()),
+                config_path: PathBuf::from("putaway.toml"),
+                state_path: PathBuf::from("state.json"),
             }))
         );
     }

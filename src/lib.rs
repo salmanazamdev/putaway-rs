@@ -13,6 +13,7 @@ pub mod history;
 pub mod naming;
 pub mod planner;
 pub mod scanner;
+pub mod state;
 
 /// The product name shown to users.
 pub const NAME: &str = "Putaway";
