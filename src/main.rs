@@ -3,11 +3,16 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as IoWrite};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use putaway::config::Config;
+use putaway::executor::{ApplyOptions, selected_operations};
+use putaway::history::{
+    BatchStatus, apply_plan_with_history, default_history_path, load_batches, undo_last_batch,
+};
 use putaway::planner::{Plan, PlanStatus, build_plan};
 use putaway::scanner::scan_configured_folders;
 
@@ -16,16 +21,26 @@ Putaway — Files in. Projects sorted. No AI required.
 
 Usage:
   putaway scan [--config <path>] [--date YYYY-MM-DD] [--json]
+  putaway apply [--config <path>] [--date YYYY-MM-DD] [--history <path>]
+                [--include-review] [--yes]
+  putaway history [--history <path>]
+  putaway undo [--history <path>] [--yes]
   putaway --help
   putaway --version
 
 Commands:
-  scan    Scan watched folders and print a dry-run plan. Moves nothing.
+  scan     Scan watched folders and print a dry-run plan. Moves nothing.
+  apply    Show the plan, ask for confirmation, then move approved files.
+  history  Show recorded batches.
+  undo     Undo the most recent completed batch.
 
 Options:
-  --config <path>   Configuration file (default: putaway.toml)
-  --date <date>     Date used in generated names (default: today, UTC)
-  --json            Print the dry-run plan as JSON
+  --config <path>    Configuration file (default: putaway.toml)
+  --date <date>      Date used in generated names (default: today, UTC)
+  --history <path>   History file (default: platform app-data folder)
+  --include-review   Also apply review items with proposed destinations
+  --json             Print the dry-run plan as JSON (scan only)
+  --yes              Skip the confirmation prompt
 ";
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,6 +48,9 @@ enum Command {
     Help,
     Version,
     Scan(ScanOptions),
+    Apply(ApplyCommandOptions),
+    History(HistoryOptions),
+    Undo(UndoOptions),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -40,6 +58,26 @@ struct ScanOptions {
     config_path: PathBuf,
     date: Option<String>,
     json: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ApplyCommandOptions {
+    config_path: PathBuf,
+    date: Option<String>,
+    history_path: PathBuf,
+    include_review: bool,
+    yes: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct HistoryOptions {
+    history_path: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct UndoOptions {
+    history_path: PathBuf,
+    yes: bool,
 }
 
 fn main() -> ExitCode {
@@ -60,6 +98,9 @@ fn run(args: &[String]) -> Result<String, String> {
         Command::Help => Ok(HELP.to_owned()),
         Command::Version => Ok(format!("putaway {}\n", env!("CARGO_PKG_VERSION"))),
         Command::Scan(options) => run_scan(&options),
+        Command::Apply(options) => run_apply(&options),
+        Command::History(options) => run_history(&options),
+        Command::Undo(options) => run_undo(&options),
     }
 }
 
@@ -69,6 +110,11 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         [flag] if matches!(flag.as_str(), "--help" | "-h" | "help") => Ok(Command::Help),
         [flag] if matches!(flag.as_str(), "--version" | "-V" | "version") => Ok(Command::Version),
         [command, rest @ ..] if command == "scan" => parse_scan_options(rest).map(Command::Scan),
+        [command, rest @ ..] if command == "apply" => parse_apply_options(rest).map(Command::Apply),
+        [command, rest @ ..] if command == "history" => {
+            parse_history_options(rest).map(Command::History)
+        }
+        [command, rest @ ..] if command == "undo" => parse_undo_options(rest).map(Command::Undo),
         _ => Err(format!("unknown command\n\n{HELP}")),
     }
 }
@@ -107,20 +153,192 @@ fn parse_scan_options(args: &[String]) -> Result<ScanOptions, String> {
     Ok(options)
 }
 
-fn run_scan(options: &ScanOptions) -> Result<String, String> {
-    let config_text = fs::read_to_string(&options.config_path).map_err(|error| {
-        format!(
-            "could not read config {}: {error}",
-            options.config_path.display()
-        )
-    })?;
+fn parse_apply_options(args: &[String]) -> Result<ApplyCommandOptions, String> {
+    let mut options = ApplyCommandOptions {
+        config_path: PathBuf::from("putaway.toml"),
+        date: None,
+        history_path: default_history_path(),
+        include_review: false,
+        yes: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                options.config_path = PathBuf::from(next_value(args, &mut index, "--config")?);
+            }
+            "--date" => options.date = Some(next_value(args, &mut index, "--date")?.to_owned()),
+            "--history" => {
+                options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
+            }
+            "--include-review" => options.include_review = true,
+            "--yes" => options.yes = true,
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => return Err(format!("unknown apply option: {unknown}\n\n{HELP}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn parse_history_options(args: &[String]) -> Result<HistoryOptions, String> {
+    let mut options = HistoryOptions {
+        history_path: default_history_path(),
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--history" => {
+                options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
+            }
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => return Err(format!("unknown history option: {unknown}\n\n{HELP}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn parse_undo_options(args: &[String]) -> Result<UndoOptions, String> {
+    let mut options = UndoOptions {
+        history_path: default_history_path(),
+        yes: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--history" => {
+                options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
+            }
+            "--yes" => options.yes = true,
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => return Err(format!("unknown undo option: {unknown}\n\n{HELP}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn next_value<'a>(args: &'a [String], index: &mut usize, option: &str) -> Result<&'a str, String> {
+    *index += 1;
+    args.get(*index)
+        .map(String::as_str)
+        .ok_or_else(|| format!("{option} requires a value"))
+}
+
+fn load_plan(config_path: &std::path::Path, date: Option<&str>) -> Result<Plan, String> {
+    let config_text = fs::read_to_string(config_path)
+        .map_err(|error| format!("could not read config {}: {error}", config_path.display()))?;
     let config = Config::from_toml_str(&config_text).map_err(|error| error.to_string())?;
     config.validate().map_err(|error| error.to_string())?;
-
     let scan = scan_configured_folders(&config);
-    let date = options.date.clone().unwrap_or_else(today_utc);
-    let plan = build_plan(&config, &scan, &date).map_err(|error| error.to_string())?;
+    let date = date.map_or_else(today_utc, str::to_owned);
+    build_plan(&config, &scan, &date).map_err(|error| error.to_string())
+}
 
+fn confirm(prompt: &str) -> Result<bool, String> {
+    print!("{prompt} [y/N] ");
+    io::stdout()
+        .flush()
+        .map_err(|error| format!("could not show confirmation prompt: {error}"))?;
+    let mut answer = String::new();
+    io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| format!("could not read confirmation: {error}"))?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+fn run_apply(options: &ApplyCommandOptions) -> Result<String, String> {
+    let plan = load_plan(&options.config_path, options.date.as_deref())?;
+    print!("{}", plan_to_text(&plan));
+    let apply_options = ApplyOptions {
+        include_review: options.include_review,
+    };
+    let selected = selected_operations(&plan, apply_options);
+    if selected.is_empty() {
+        return Ok("No files selected to apply.\n".to_owned());
+    }
+    if !options.yes && !confirm(&format!("Apply {} file move(s)?", selected.len()))? {
+        return Ok("Cancelled. Nothing was moved.\n".to_owned());
+    }
+
+    let result = apply_plan_with_history(&plan, apply_options, &options.history_path)
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Applied {} file move(s). Batch: {}\nHistory: {}\nUndo with: putaway undo --history {}\n",
+        result.report.operations.len(),
+        result.batch_id.as_deref().unwrap_or("none"),
+        options.history_path.display(),
+        options.history_path.display()
+    ))
+}
+
+fn run_history(options: &HistoryOptions) -> Result<String, String> {
+    let batches = load_batches(&options.history_path).map_err(|error| error.to_string())?;
+    if batches.is_empty() {
+        return Ok(format!(
+            "No batches recorded in {}.\n",
+            options.history_path.display()
+        ));
+    }
+
+    let mut output = String::new();
+    for batch in batches.iter().rev() {
+        let _ = writeln!(
+            output,
+            "{}  {:?}  {} file(s)",
+            batch.id,
+            batch.status,
+            batch.operations.len()
+        );
+        for operation in &batch.operations {
+            let _ = writeln!(
+                output,
+                "  {} -> {}",
+                operation.source.display(),
+                operation.destination.display()
+            );
+        }
+    }
+    Ok(output)
+}
+
+fn run_undo(options: &UndoOptions) -> Result<String, String> {
+    let batches = load_batches(&options.history_path).map_err(|error| error.to_string())?;
+    let Some(batch) = batches
+        .iter()
+        .rev()
+        .find(|batch| batch.status == BatchStatus::Completed)
+    else {
+        return Err("no completed batch to undo".to_owned());
+    };
+
+    println!(
+        "Undo batch {} ({} file(s)):",
+        batch.id,
+        batch.operations.len()
+    );
+    for operation in batch.operations.iter().rev() {
+        println!(
+            "  {} -> {}",
+            operation.destination.display(),
+            operation.source.display()
+        );
+    }
+    if !options.yes && !confirm("Undo this batch?")? {
+        return Ok("Cancelled. Nothing was moved.\n".to_owned());
+    }
+
+    let result = undo_last_batch(&options.history_path).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "Undid batch {}. Restored {} file(s).\n",
+        result.batch_id,
+        result.operations.len()
+    ))
+}
+
+fn run_scan(options: &ScanOptions) -> Result<String, String> {
+    let plan = load_plan(&options.config_path, options.date.as_deref())?;
     if options.json {
         Ok(plan_to_json(&plan))
     } else {
