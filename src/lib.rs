@@ -5,6 +5,7 @@
 //! extensions may suggest classifications in the future, but they will never
 //! bypass the planner and executor safety layers.
 
+pub mod classifier;
 pub mod config;
 pub mod naming;
 pub mod scanner;
