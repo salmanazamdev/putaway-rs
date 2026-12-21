@@ -5,6 +5,8 @@
 //! extensions may suggest classifications in the future, but they will never
 //! bypass the planner and executor safety layers.
 
+pub mod config;
+
 /// The product name shown to users.
 pub const NAME: &str = "Putaway";
 
