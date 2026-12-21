@@ -8,6 +8,7 @@
 pub mod classifier;
 pub mod config;
 pub mod naming;
+pub mod planner;
 pub mod scanner;
 
 /// The product name shown to users.
