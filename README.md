@@ -6,9 +6,8 @@ Putaway is a local-first, cross-platform Rust file organizer that renames and
 routes new files into the right project folders using your rules and active
 project.
 
-> Status: pre-alpha. The dry-run engine is implemented: configuration,
-> scanning, naming, classification, planning, and CLI scan output. Putaway
-> does not move files yet.
+> Status: pre-alpha. Dry-run planning, safe apply, append-only history, exact
+> duplicate detection, and undo are implemented. Watching is next.
 
 ## The idea
 
@@ -81,6 +80,19 @@ cargo run -- scan --config examples/creator.toml --json
 The scan command reads the configuration, scans watched folders, classifies
 files, and prints proposed destinations with confidence and reasons. It does
 not create folders or move files.
+
+## Apply and undo
+
+```bash
+cargo run -- apply --config examples/creator.toml
+cargo run -- history
+cargo run -- undo
+```
+
+Apply shows the complete plan and asks for confirmation before moving files.
+Review items are skipped unless `--include-review` is supplied after reading
+the plan. Every applied batch is recorded in append-only JSONL history, and
+undo restores exact original paths without overwriting anything.
 
 ## Development
 

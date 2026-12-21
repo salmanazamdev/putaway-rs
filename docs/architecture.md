@@ -95,8 +95,8 @@ paths or one operating system's directory layout.
 
 1. **Dry-run engine (implemented):** config, scanner, classifier, naming,
    planner, and CLI scan output. Moves nothing.
-2. **Safe execution:** apply without overwriting, history, duplicate handling,
-   and undo.
+2. **Safe execution (implemented):** apply without overwriting, append-only
+   JSONL history, exact duplicate handling, and undo.
 3. **Watcher and review:** stable-file detection, active-project switching,
    review queue, and rule learning from repeated corrections.
 4. **Usability:** presets, documentation, installers, and a small tray or

@@ -23,3 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dry-run planner with project folder overrides, review-mode handling, and
   destination collision numbering.
 - `putaway scan` CLI command with text and JSON dry-run output.
+- Safe executor with complete batch preflight, no-overwrite moves,
+  cross-device copy fallback, and rollback on partial failure.
+- Append-only JSONL batch history and undo that restores exact original
+  paths without overwriting.
+- Exact duplicate detection that sends duplicate destinations to review.
+- `putaway apply`, `putaway history`, and `putaway undo` CLI commands.
