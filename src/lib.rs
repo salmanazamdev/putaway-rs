@@ -6,6 +6,7 @@
 //! bypass the planner and executor safety layers.
 
 pub mod config;
+pub mod naming;
 pub mod scanner;
 
 /// The product name shown to users.
