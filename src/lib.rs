@@ -7,6 +7,7 @@
 
 pub mod classifier;
 pub mod config;
+pub mod duplicates;
 pub mod executor;
 pub mod history;
 pub mod naming;

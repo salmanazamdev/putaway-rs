@@ -4,12 +4,13 @@
 //! project folder overrides, mode, and collision checks. It only reads
 //! whether destination paths exist; it never creates folders or moves files.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::classifier::{Classification, DecisionAction, classify};
 use crate::config::{Config, Mode, ValidationError};
+use crate::duplicates::files_are_exact_duplicates;
 use crate::naming::{
     NamingContext, NamingError, descriptive_slug, destination_file_name, numbered_file_name,
 };
@@ -145,7 +146,7 @@ pub fn build_plan(config: &Config, scan: &ScanReport, date: &str) -> Result<Plan
     }
 
     let mut items = Vec::with_capacity(scan.files.len());
-    let mut reserved_destinations = BTreeSet::new();
+    let mut reserved_destinations: BTreeMap<String, PathBuf> = BTreeMap::new();
     let mut sequence_counts: BTreeMap<String, u32> = BTreeMap::new();
 
     for file in &scan.files {
@@ -173,7 +174,7 @@ fn build_item(
     file: &ScannedFile,
     classification: Classification,
     date: &str,
-    reserved_destinations: &mut BTreeSet<String>,
+    reserved_destinations: &mut BTreeMap<String, PathBuf>,
     sequence_counts: &mut BTreeMap<String, u32>,
 ) -> Result<PlanItem, PlanError> {
     let mut reasons = classification.reasons.clone();
@@ -189,7 +190,8 @@ fn build_item(
         reasons.push("configuration mode is review, so nothing moves automatically".to_owned());
     }
 
-    let destination = if matches!(status, PlanStatus::Ready | PlanStatus::Review) {
+    let (destination, exact_duplicate) = if matches!(status, PlanStatus::Ready | PlanStatus::Review)
+    {
         destination_for(
             config,
             file,
@@ -200,8 +202,11 @@ fn build_item(
             &mut reasons,
         )?
     } else {
-        None
+        (None, false)
     };
+    if exact_duplicate {
+        status = PlanStatus::Review;
+    }
 
     if destination.as_deref() == Some(file.path.as_path()) {
         status = PlanStatus::Leave;
@@ -224,20 +229,20 @@ fn destination_for(
     file: &ScannedFile,
     classification: &Classification,
     date: &str,
-    reserved_destinations: &mut BTreeSet<String>,
+    reserved_destinations: &mut BTreeMap<String, PathBuf>,
     sequence_counts: &mut BTreeMap<String, u32>,
     reasons: &mut Vec<String>,
-) -> Result<Option<PathBuf>, PlanError> {
+) -> Result<(Option<PathBuf>, bool), PlanError> {
     let (Some(project_id), Some(category_id)) = (
         classification.project_id.as_deref(),
         classification.category_id.as_deref(),
     ) else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let (Some(project), Some(category)) =
         (config.project(project_id), config.category(category_id))
     else {
-        return Ok(None);
+        return Ok((None, false));
     };
 
     let folder = classification
@@ -282,22 +287,68 @@ fn destination_for(
         reserved_destinations,
         reasons,
     );
-    Ok(Some(destination))
+    let exact_duplicate = destination.is_none();
+    Ok((destination, exact_duplicate))
 }
 
 fn reserve_destination(
     folder: &Path,
     file_name: &str,
     source: &Path,
-    reserved_destinations: &mut BTreeSet<String>,
+    reserved_destinations: &mut BTreeMap<String, PathBuf>,
     reasons: &mut Vec<String>,
-) -> PathBuf {
+) -> Option<PathBuf> {
     let mut candidate = folder.join(file_name);
     let mut number = 1_u32;
 
-    while candidate != source
-        && (candidate.exists() || reserved_destinations.contains(&destination_key(&candidate)))
-    {
+    loop {
+        if candidate == source {
+            reserved_destinations.insert(destination_key(&candidate), source.to_path_buf());
+            return Some(candidate);
+        }
+
+        let existing_duplicate = if candidate.is_file() {
+            match files_are_exact_duplicates(source, &candidate) {
+                Ok(true) => Some(candidate.clone()),
+                Ok(false) => None,
+                Err(error) => {
+                    reasons.push(format!(
+                        "could not compare existing destination {}: {error}",
+                        candidate.display()
+                    ));
+                    None
+                }
+            }
+        } else if let Some(reserved_source) =
+            reserved_destinations.get(&destination_key(&candidate))
+        {
+            match files_are_exact_duplicates(source, reserved_source) {
+                Ok(true) => Some(candidate.clone()),
+                Ok(false) => None,
+                Err(error) => {
+                    reasons.push(format!(
+                        "could not compare reserved destination {}: {error}",
+                        candidate.display()
+                    ));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Some(duplicate_path) = existing_duplicate {
+            reasons.push(format!(
+                "exact duplicate already planned or present at {}; review before moving",
+                duplicate_path.display()
+            ));
+            return None;
+        }
+
+        if !candidate.exists() && !reserved_destinations.contains_key(&destination_key(&candidate))
+        {
+            break;
+        }
         number += 1;
         candidate = folder.join(numbered_file_name(file_name, number));
     }
@@ -310,8 +361,8 @@ fn reserve_destination(
                 .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
         ));
     }
-    reserved_destinations.insert(destination_key(&candidate));
-    candidate
+    reserved_destinations.insert(destination_key(&candidate), source.to_path_buf());
+    Some(candidate)
 }
 
 fn destination_key(path: &Path) -> String {
@@ -490,6 +541,40 @@ mod tests {
         assert_eq!(
             plan.items[1].destination,
             Some(root.0.join("evidence/2026-12-21_video_screenshot-03.png"))
+        );
+    }
+    #[test]
+    fn exact_duplicate_destination_requires_review_without_move() {
+        let root = TestFolder::new("duplicate");
+        let source_folder = root.0.join("inbox/Screenshots");
+        fs::create_dir_all(&source_folder).expect("source folder should be created");
+        fs::create_dir_all(root.0.join("evidence")).expect("evidence folder should be created");
+        fs::write(source_folder.join("Screenshot_20261221.png"), b"same image")
+            .expect("source should be written");
+        fs::write(
+            root.0.join("evidence/2026-12-21_video_screenshot.png"),
+            b"same image",
+        )
+        .expect("existing duplicate should be written");
+        let scan = ScanReport {
+            files: vec![scanned(
+                "Screenshot_20261221",
+                "png",
+                &source_folder.to_string_lossy(),
+            )],
+            ..ScanReport::default()
+        };
+
+        let plan =
+            build_plan(&config(&root.0, "auto"), &scan, "2026-12-21").expect("plan should build");
+
+        assert_eq!(plan.items[0].status, PlanStatus::Review);
+        assert_eq!(plan.items[0].destination, None);
+        assert!(
+            plan.items[0]
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("exact duplicate"))
         );
     }
 }
