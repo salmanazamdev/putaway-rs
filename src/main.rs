@@ -14,6 +14,9 @@ use putaway::history::{
     BatchStatus, apply_plan_with_history, default_history_path, load_batches, undo_last_batch,
 };
 use putaway::planner::{Plan, PlanStatus, build_plan};
+use putaway::review::{
+    ReviewItem, ReviewStatus, approve_item, default_review_path, refresh_queue, reject_item,
+};
 use putaway::scanner::scan_configured_folders;
 use putaway::state::{AppState, apply_state_to_config, default_state_path, load_state, save_state};
 
@@ -27,6 +30,9 @@ Usage:
   putaway scan [--config <path>] [--state <path>] [--date YYYY-MM-DD] [--json]
   putaway apply [--config <path>] [--state <path>] [--date YYYY-MM-DD]
                 [--history <path>] [--include-review] [--yes]
+  putaway review [list] [--review <path>] [--history <path>] [--all]
+  putaway review approve <item-id> [--review <path>] [--history <path>] [--yes]
+  putaway review reject <item-id> [--review <path>]
   putaway history [--history <path>]
   putaway undo [--history <path>] [--yes]
   putaway --help
@@ -36,6 +42,7 @@ Commands:
   project  List projects or switch the active project.
   scan     Scan watched folders and print a dry-run plan. Moves nothing.
   apply    Show the plan, ask for confirmation, then move approved files.
+  review   Approve or reject uncertain files one by one.
   history  Show recorded batches.
   undo     Undo the most recent completed batch.
 
@@ -44,6 +51,8 @@ Options:
   --date <date>      Date used in generated names (default: today, UTC)
   --history <path>   History file (default: platform app-data folder)
   --state <path>     State file (default: platform app-data folder)
+  --review <path>    Review queue file (default: platform app-data folder)
+  --all              Show completed review items too (review list only)
   --include-review   Also apply review items with proposed destinations
   --json             Print the dry-run plan as JSON (scan only)
   --yes              Skip the confirmation prompt
@@ -56,6 +65,7 @@ enum Command {
     Project(ProjectOptions),
     Scan(ScanOptions),
     Apply(ApplyCommandOptions),
+    Review(ReviewOptions),
     History(HistoryOptions),
     Undo(UndoOptions),
 }
@@ -94,6 +104,23 @@ struct ApplyCommandOptions {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+enum ReviewAction {
+    Interactive,
+    List,
+    Approve(String),
+    Reject(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ReviewOptions {
+    action: ReviewAction,
+    review_path: PathBuf,
+    history_path: PathBuf,
+    all: bool,
+    yes: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 struct HistoryOptions {
     history_path: PathBuf,
 }
@@ -124,6 +151,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Command::Project(options) => run_project(&options),
         Command::Scan(options) => run_scan(&options),
         Command::Apply(options) => run_apply(&options),
+        Command::Review(options) => run_review(&options),
         Command::History(options) => run_history(&options),
         Command::Undo(options) => run_undo(&options),
     }
@@ -139,6 +167,9 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         [command, rest @ ..] if command == "scan" => parse_scan_options(rest).map(Command::Scan),
         [command, rest @ ..] if command == "apply" => parse_apply_options(rest).map(Command::Apply),
+        [command, rest @ ..] if command == "review" => {
+            parse_review_options(rest).map(Command::Review)
+        }
         [command, rest @ ..] if command == "history" => {
             parse_history_options(rest).map(Command::History)
         }
@@ -260,6 +291,53 @@ fn parse_apply_options(args: &[String]) -> Result<ApplyCommandOptions, String> {
             "--yes" => options.yes = true,
             "--help" | "-h" => return Err(HELP.to_owned()),
             unknown => return Err(format!("unknown apply option: {unknown}\n\n{HELP}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn parse_review_options(args: &[String]) -> Result<ReviewOptions, String> {
+    let mut options = ReviewOptions {
+        action: ReviewAction::Interactive,
+        review_path: default_review_path(),
+        history_path: default_history_path(),
+        all: false,
+        yes: false,
+    };
+    let mut index = 0;
+    let mut action_seen = false;
+    while index < args.len() {
+        match args[index].as_str() {
+            "list" if !action_seen => {
+                options.action = ReviewAction::List;
+                action_seen = true;
+            }
+            "approve" if !action_seen => {
+                options.action = ReviewAction::Approve(
+                    next_value(args, &mut index, "review approve")?.to_owned(),
+                );
+                action_seen = true;
+            }
+            "reject" if !action_seen => {
+                options.action =
+                    ReviewAction::Reject(next_value(args, &mut index, "review reject")?.to_owned());
+                action_seen = true;
+            }
+            "--review" => {
+                options.review_path = PathBuf::from(next_value(args, &mut index, "--review")?);
+            }
+            "--history" => {
+                options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
+            }
+            "--all" => options.all = true,
+            "--yes" => options.yes = true,
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => {
+                return Err(format!(
+                    "unknown review option or action: {unknown}\n\n{HELP}"
+                ));
+            }
         }
         index += 1;
     }
@@ -456,6 +534,139 @@ fn run_apply(options: &ApplyCommandOptions) -> Result<String, String> {
         options.history_path.display(),
         options.history_path.display()
     ))
+}
+
+fn run_review(options: &ReviewOptions) -> Result<String, String> {
+    match &options.action {
+        ReviewAction::List => {
+            let queue = refresh_queue(&options.review_path).map_err(|error| error.to_string())?;
+            let items: Vec<&ReviewItem> = queue
+                .items
+                .iter()
+                .filter(|item| options.all || item.status == ReviewStatus::Pending)
+                .collect();
+            if items.is_empty() {
+                return Ok(if options.all {
+                    "Review queue is empty.\n".to_owned()
+                } else {
+                    "No files waiting for review.\n".to_owned()
+                });
+            }
+            let mut output = String::new();
+            for item in items {
+                output.push_str(&review_item_to_text(item));
+                output.push('\n');
+            }
+            Ok(output)
+        }
+        ReviewAction::Approve(item_id) => {
+            let queue = refresh_queue(&options.review_path).map_err(|error| error.to_string())?;
+            let item = queue
+                .items
+                .iter()
+                .find(|item| item.id == *item_id)
+                .ok_or_else(|| format!("review item not found: {item_id}"))?;
+            print!("{}", review_item_to_text(item));
+            if !options.yes && !confirm("Approve and move this file?")? {
+                return Ok("Cancelled. Nothing was moved.\n".to_owned());
+            }
+            let approved = approve_item(&options.review_path, item_id, &options.history_path)
+                .map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Approved {}. Batch: {}\nUndo with: putaway undo --history {}\n",
+                approved.item.id,
+                approved.batch_id.as_deref().unwrap_or("none"),
+                options.history_path.display()
+            ))
+        }
+        ReviewAction::Reject(item_id) => {
+            let rejected =
+                reject_item(&options.review_path, item_id).map_err(|error| error.to_string())?;
+            Ok(format!(
+                "Rejected {}. File left alone: {}\n",
+                rejected.id,
+                rejected.source.display()
+            ))
+        }
+        ReviewAction::Interactive => run_review_interactive(options),
+    }
+}
+
+fn run_review_interactive(options: &ReviewOptions) -> Result<String, String> {
+    let queue = refresh_queue(&options.review_path).map_err(|error| error.to_string())?;
+    let pending: Vec<ReviewItem> = queue.pending().into_iter().cloned().collect();
+    if pending.is_empty() {
+        return Ok("No files waiting for review.\n".to_owned());
+    }
+
+    let mut approved = 0;
+    let mut rejected = 0;
+    let mut skipped = 0;
+    for item in pending {
+        print!("{}", review_item_to_text(&item));
+        print!("Approve? [y]es / [n]o, reject / [Enter] skip / [q]uit: ");
+        io::stdout()
+            .flush()
+            .map_err(|error| format!("could not show review prompt: {error}"))?;
+        let mut answer = String::new();
+        io::stdin()
+            .read_line(&mut answer)
+            .map_err(|error| format!("could not read review answer: {error}"))?;
+        match answer.trim().to_lowercase().as_str() {
+            "y" | "yes" => {
+                match approve_item(&options.review_path, &item.id, &options.history_path) {
+                    Ok(report) => {
+                        approved += 1;
+                        println!(
+                            "Approved. Batch: {}",
+                            report.batch_id.as_deref().unwrap_or("none")
+                        );
+                    }
+                    Err(error) => println!("Could not approve: {error}"),
+                }
+            }
+            "n" | "no" => {
+                reject_item(&options.review_path, &item.id).map_err(|error| error.to_string())?;
+                rejected += 1;
+                println!("Rejected. File left alone.");
+            }
+            "q" | "quit" => break,
+            _ => {
+                skipped += 1;
+                println!("Skipped.");
+            }
+        }
+        println!();
+    }
+
+    Ok(format!(
+        "Review finished: {approved} approved, {rejected} rejected, {skipped} skipped.\n"
+    ))
+}
+
+fn review_item_to_text(item: &ReviewItem) -> String {
+    let mut output = String::new();
+    let _ = writeln!(
+        output,
+        "[{:?}] {}  {}%",
+        item.status, item.id, item.confidence
+    );
+    let _ = writeln!(output, "  {}", item.source.display());
+    if let Some(destination) = &item.destination {
+        let _ = writeln!(output, "  -> {}", destination.display());
+    } else {
+        output.push_str("  -> no proposed destination\n");
+    }
+    if let Some(project_id) = &item.project_id {
+        let _ = writeln!(output, "  project: {project_id}");
+    }
+    if let Some(category_id) = &item.category_id {
+        let _ = writeln!(output, "  category: {category_id}");
+    }
+    for reason in &item.reasons {
+        let _ = writeln!(output, "  - {reason}");
+    }
+    output
 }
 
 fn run_history(options: &HistoryOptions) -> Result<String, String> {
@@ -725,8 +936,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        Command, ProjectAction, ProjectOptions, ScanOptions, date_from_days, json_string,
-        parse_args,
+        Command, ProjectAction, ProjectOptions, ReviewAction, ReviewOptions, ScanOptions,
+        date_from_days, json_string, parse_args,
     };
     use putaway::state::default_state_path;
 
@@ -764,6 +975,27 @@ mod tests {
                 action: ProjectAction::Use("video-project".to_owned()),
                 config_path: PathBuf::from("putaway.toml"),
                 state_path: PathBuf::from("state.json"),
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_review_approve() {
+        assert_eq!(
+            parse_args(&[
+                "review".to_owned(),
+                "approve".to_owned(),
+                "r123".to_owned(),
+                "--review".to_owned(),
+                "queue.json".to_owned(),
+                "--yes".to_owned(),
+            ]),
+            Ok(Command::Review(ReviewOptions {
+                action: ReviewAction::Approve("r123".to_owned()),
+                review_path: PathBuf::from("queue.json"),
+                history_path: putaway::history::default_history_path(),
+                all: false,
+                yes: true,
             }))
         );
     }

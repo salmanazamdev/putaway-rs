@@ -12,6 +12,7 @@ pub mod executor;
 pub mod history;
 pub mod naming;
 pub mod planner;
+pub mod review;
 pub mod scanner;
 pub mod state;
 

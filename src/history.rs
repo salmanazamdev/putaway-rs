@@ -178,6 +178,23 @@ pub fn apply_plan_with_history(
 ) -> Result<RecordedApplyReport, HistoryError> {
     let operations = selected_operations(plan, options);
     let skipped = plan.items.len().saturating_sub(operations.len());
+    apply_operations_with_history(operations, skipped, history_path)
+}
+
+/// Applies explicit operations and records the batch in append-only history.
+///
+/// This is used for individually approved review-queue items. The intent
+/// record is written before any file moves.
+///
+/// # Errors
+///
+/// Returns [`HistoryError`] when history cannot be written or execution
+/// fails.
+pub fn apply_operations_with_history(
+    operations: Vec<MoveOperation>,
+    skipped: usize,
+    history_path: &Path,
+) -> Result<RecordedApplyReport, HistoryError> {
     if operations.is_empty() {
         return Ok(RecordedApplyReport {
             batch_id: None,
