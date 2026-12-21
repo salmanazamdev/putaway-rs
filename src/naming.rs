@@ -4,6 +4,10 @@
 //! filename. Generic names receive a stable fallback such as `screenshot` or
 //! `download`, and the planner adds sequence numbers when needed.
 
+use std::fmt;
+
+use crate::config::NamingConfig;
+
 /// Converts text into a lowercase, hyphen-separated slug.
 ///
 /// Unicode letters and numbers are preserved. Every run of other characters
@@ -66,6 +70,169 @@ pub fn descriptive_slug(file_stem: &str, fallback: &str) -> String {
     } else {
         slug
     }
+}
+
+/// Values available to a naming template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamingContext {
+    /// Date text, normally `YYYY-MM-DD`.
+    pub date: String,
+    /// Project identifier or name.
+    pub project: String,
+    /// Short project slug.
+    pub project_slug: String,
+    /// Category identifier.
+    pub category: String,
+    /// Descriptive filename slug.
+    pub slug: String,
+    /// Sequence number for generic or colliding names.
+    pub sequence: Option<u32>,
+    /// File extension without a leading dot.
+    pub extension: String,
+}
+
+/// An error produced while rendering a naming template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NamingError {
+    /// Template contains a variable Putaway does not support.
+    UnknownVariable(String),
+    /// Template contains `{` without a matching `}`.
+    UnclosedVariable,
+    /// Template contains `{seq}` but no sequence number was supplied.
+    MissingSequence,
+    /// Rendering produced no usable filename.
+    EmptyResult,
+}
+
+impl fmt::Display for NamingError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnknownVariable(variable) => {
+                write!(formatter, "unknown naming variable {{{variable}}}")
+            }
+            Self::UnclosedVariable => write!(formatter, "naming template has an unclosed variable"),
+            Self::MissingSequence => {
+                write!(formatter, "naming template requires a sequence number")
+            }
+            Self::EmptyResult => write!(formatter, "naming template produced an empty filename"),
+        }
+    }
+}
+
+impl std::error::Error for NamingError {}
+
+/// Renders a destination filename from the configured naming template.
+///
+/// # Errors
+///
+/// Returns [`NamingError`] for unknown or unclosed variables, a missing
+/// sequence number, or an empty rendered filename.
+pub fn destination_file_name(
+    naming: &NamingConfig,
+    context: &NamingContext,
+) -> Result<String, NamingError> {
+    render_template(&naming.template, context, naming.lowercase)
+}
+
+/// Renders a naming template with explicit values.
+///
+/// Supported variables are `{date}`, `{project}`, `{project_slug}`,
+/// `{category}`, `{slug}`, `{seq}`, and `{ext}`. Sequence numbers are padded
+/// to three digits. Characters that are invalid in Windows filenames are
+/// replaced with hyphens.
+///
+/// # Errors
+///
+/// Returns [`NamingError`] for unknown or unclosed variables, a missing
+/// sequence number, or an empty rendered filename.
+pub fn render_template(
+    template: &str,
+    context: &NamingContext,
+    lowercase: bool,
+) -> Result<String, NamingError> {
+    let mut rendered = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(open) = rest.find('{') {
+        rendered.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            return Err(NamingError::UnclosedVariable);
+        };
+        let variable = &after_open[..close];
+        let value = match variable {
+            "date" => context.date.clone(),
+            "project" => slugify(&context.project),
+            "project_slug" => slugify(&context.project_slug),
+            "category" => slugify(&context.category),
+            "slug" => slugify(&context.slug),
+            "seq" => context
+                .sequence
+                .map(|sequence| format!("{sequence:03}"))
+                .ok_or(NamingError::MissingSequence)?,
+            "ext" => context.extension.trim_start_matches('.').to_lowercase(),
+            _ => return Err(NamingError::UnknownVariable(variable.to_owned())),
+        };
+        rendered.push_str(&value);
+        rest = &after_open[close + 1..];
+    }
+    rendered.push_str(rest);
+
+    let mut filename = sanitize_filename(&rendered);
+    if lowercase {
+        filename = filename.to_lowercase();
+    }
+    if filename.is_empty() {
+        Err(NamingError::EmptyResult)
+    } else {
+        Ok(filename)
+    }
+}
+
+/// Returns a numbered collision name such as `report-02.pdf`.
+///
+/// Numbers below two return the original filename unchanged. The planner is
+/// responsible for checking whether the numbered name is actually free.
+#[must_use]
+pub fn numbered_file_name(file_name: &str, number: u32) -> String {
+    if number < 2 {
+        return file_name.to_owned();
+    }
+
+    let path = std::path::Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .map_or(file_name, |stem| stem.to_str().unwrap_or(file_name));
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some(extension) if !extension.is_empty() => {
+            format!("{stem}-{number:02}.{extension}")
+        }
+        _ => format!("{file_name}-{number:02}"),
+    }
+}
+
+fn sanitize_filename(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|character| {
+            if character.is_control()
+                || matches!(
+                    character,
+                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+                )
+            {
+                '-'
+            } else {
+                character
+            }
+        })
+        .collect();
+
+    sanitized
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .trim_start_matches(['.', ' '])
+        .to_owned()
 }
 
 fn strip_duplicate_suffix(mut value: &str) -> &str {
@@ -135,7 +302,9 @@ fn is_date_triple(first: &str, second: &str, third: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{descriptive_slug, slugify};
+    use super::{
+        NamingContext, NamingError, descriptive_slug, numbered_file_name, render_template, slugify,
+    };
 
     #[test]
     fn slugify_is_deterministic() {
@@ -180,6 +349,62 @@ mod tests {
             "fotmob-ratings"
         );
         assert_eq!(descriptive_slug("Download 20261221", "file"), "download");
+    }
+
+    fn context() -> NamingContext {
+        NamingContext {
+            date: "2026-12-21".to_owned(),
+            project: "Video Project".to_owned(),
+            project_slug: "video".to_owned(),
+            category: "screenshot".to_owned(),
+            slug: "fotmob-ratings".to_owned(),
+            sequence: Some(7),
+            extension: "JPG".to_owned(),
+        }
+    }
+
+    #[test]
+    fn renders_default_template() {
+        assert_eq!(
+            render_template("{date}_{project_slug}_{slug}.{ext}", &context(), true)
+                .expect("template should render"),
+            "2026-12-21_video_fotmob-ratings.jpg"
+        );
+        assert_eq!(
+            render_template("{category}-{slug}-{seq}.{ext}", &context(), true)
+                .expect("sequence template should render"),
+            "screenshot-fotmob-ratings-007.jpg"
+        );
+    }
+
+    #[test]
+    fn template_errors_are_explicit() {
+        assert_eq!(
+            render_template("{unknown}.{ext}", &context(), true),
+            Err(NamingError::UnknownVariable("unknown".to_owned()))
+        );
+        assert_eq!(
+            render_template("{slug", &context(), true),
+            Err(NamingError::UnclosedVariable)
+        );
+
+        let mut without_sequence = context();
+        without_sequence.sequence = None;
+        assert_eq!(
+            render_template("{slug}-{seq}.{ext}", &without_sequence, true),
+            Err(NamingError::MissingSequence)
+        );
+    }
+
+    #[test]
+    fn numbered_names_handle_collisions() {
+        assert_eq!(numbered_file_name("report.pdf", 1), "report.pdf");
+        assert_eq!(numbered_file_name("report.pdf", 2), "report-02.pdf");
+        assert_eq!(
+            numbered_file_name("archive.tar.gz", 12),
+            "archive.tar-12.gz"
+        );
+        assert_eq!(numbered_file_name("README", 3), "README-03");
     }
 
     #[test]
