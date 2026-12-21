@@ -1,0 +1,44 @@
+version = 1
+mode = "review"
+active_project = "video-project"
+
+[watch]
+folders = ["~/Downloads", "~/Pictures/Screenshots"]
+ignore_extensions = ["crdownload", "part", "tmp"]
+stable_for_seconds = 5
+
+[naming]
+template = "{date}_{project_slug}_{slug}.{ext}"
+lowercase = true
+
+[[projects]]
+id = "video-project"
+name = "Video Project"
+slug = "video"
+root = "~/Projects/video-project"
+keywords = ["video-project", "thumbnail"]
+
+[projects.folders]
+screenshot = "evidence"
+image = "assets"
+
+[[categories]]
+id = "screenshot"
+folder = "evidence"
+priority = 900
+extensions = ["png"]
+source_folder_contains = ["screenshots"]
+
+[[categories]]
+id = "image"
+folder = "assets"
+priority = 500
+extensions = ["jpg", "jpeg", "webp"]
+
+[[rules]]
+name = "Thumbnails stay with the video project"
+priority = 1000
+filename_contains = ["thumbnail"]
+project = "video-project"
+category = "image"
+action = "move"

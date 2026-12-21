@@ -3,6 +3,7 @@
 # This format is a design draft for the pre-alpha dry-run engine. It is not
 # stable yet. Paths and project names below are generic examples only.
 
+version = 1
 mode = "review"
 active_project = "video-project"
 

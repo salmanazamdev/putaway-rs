@@ -12,3 +12,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Initial Rust project skeleton.
 - Project principles, contribution guide, and generic creator example.
 - Architecture, safety invariants, and initial architecture decision records.
+- TOML configuration models, strict parsing, and validation for duplicate IDs,
+  broken references, naming templates, and unsafe relative folders.

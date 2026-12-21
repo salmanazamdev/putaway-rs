@@ -64,9 +64,11 @@ Safe apply and undo come after the decision engine is proven.
 
 ## Example configuration
 
-See [`examples/creator.toml`](examples/creator.toml) for the direction of the
-configuration format. The format is not stable yet and may change before the
-first release.
+See [`examples/creator.toml`](examples/creator.toml) for a generic example and
+[`docs/configuration.md`](docs/configuration.md) for the current schema. The
+parser rejects unknown fields, and validation reports broken references and
+unsafe folder paths before any planning happens. The format is not stable yet
+and may change before the first release.
 
 ## Development
 

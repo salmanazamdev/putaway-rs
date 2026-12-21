@@ -1,0 +1,26 @@
+version = 1
+active_project = "missing-project"
+
+[watch]
+folders = ["~/Downloads"]
+
+[[projects]]
+id = "video-project"
+name = "Video Project"
+root = "~/Projects/video-project"
+
+[[projects]]
+id = "video-project"
+name = "Duplicate Video Project"
+root = "~/Projects/duplicate"
+
+[[categories]]
+id = "image"
+folder = "../outside"
+extensions = [".png"]
+
+[[rules]]
+name = "Broken rule"
+filename_contains = ["thumbnail"]
+project = "missing-project"
+category = "missing-category"
