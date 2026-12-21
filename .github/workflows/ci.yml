@@ -61,7 +61,7 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust 1.85
-        uses: dtolnay/rust-toolchain@1.85.0
+        uses: dtolnay/rust-toolchain@1.120.0
 
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
