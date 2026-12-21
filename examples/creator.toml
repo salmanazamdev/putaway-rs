@@ -1,0 +1,72 @@
+# Putaway example configuration.
+#
+# This format is a design draft for the pre-alpha dry-run engine. It is not
+# stable yet. Paths and project names below are generic examples only.
+
+mode = "review"
+active_project = "video-project"
+
+[watch]
+folders = [
+  "~/Downloads",
+  "~/Pictures/Screenshots",
+]
+ignore_extensions = ["crdownload", "part", "tmp"]
+stable_for_seconds = 5
+
+[naming]
+template = "{date}_{project_slug}_{slug}.{ext}"
+lowercase = true
+
+[[projects]]
+id = "video-project"
+name = "Video Project"
+root = "~/Projects/video-project"
+keywords = ["video-project", "thumbnail", "voiceover"]
+
+[projects.folders]
+assets = "assets"
+evidence = "evidence"
+thumbnails = "thumbnails"
+scripts = "scripts"
+voiceover = "voiceover"
+music = "music"
+exports = "exports"
+references = "references"
+
+[[projects]]
+id = "personal-finance"
+name = "Personal Finance"
+root = "~/Documents/personal-finance"
+keywords = ["invoice", "receipt", "statement"]
+
+[projects.folders]
+documents = "documents"
+receipts = "receipts"
+statements = "statements"
+
+[[categories]]
+id = "screenshot"
+extensions = ["png"]
+folder = "evidence"
+
+[[categories]]
+id = "image"
+extensions = ["jpg", "jpeg", "webp", "gif"]
+folder = "assets"
+
+[[categories]]
+id = "audio"
+extensions = ["mp3", "wav", "m4a", "flac"]
+folder = "voiceover"
+
+[[categories]]
+id = "document"
+extensions = ["pdf", "md", "txt", "docx"]
+folder = "documents"
+
+[[rules]]
+name = "Invoices belong to finance"
+filename_contains = ["invoice", "receipt"]
+project = "personal-finance"
+category = "document"
