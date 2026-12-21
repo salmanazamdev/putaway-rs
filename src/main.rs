@@ -6,7 +6,8 @@ use std::fs;
 use std::io::{self, Write as IoWrite};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use putaway::config::Config;
 use putaway::executor::{ApplyOptions, selected_operations};
@@ -19,6 +20,7 @@ use putaway::review::{
 };
 use putaway::scanner::scan_configured_folders;
 use putaway::state::{AppState, apply_state_to_config, default_state_path, load_state, save_state};
+use putaway::watcher::Watcher;
 
 const HELP: &str = "\
 Putaway — Files in. Projects sorted. No AI required.
@@ -30,6 +32,9 @@ Usage:
   putaway scan [--config <path>] [--state <path>] [--date YYYY-MM-DD] [--json]
   putaway apply [--config <path>] [--state <path>] [--date YYYY-MM-DD]
                 [--history <path>] [--include-review] [--yes]
+  putaway watch [--config <path>] [--state <path>] [--history <path>]
+                [--review <path>] [--date YYYY-MM-DD]
+                [--poll-seconds <seconds>] [--once]
   putaway review [list] [--review <path>] [--history <path>] [--all]
   putaway review approve <item-id> [--review <path>] [--history <path>] [--yes]
   putaway review reject <item-id> [--review <path>]
@@ -42,6 +47,7 @@ Commands:
   project  List projects or switch the active project.
   scan     Scan watched folders and print a dry-run plan. Moves nothing.
   apply    Show the plan, ask for confirmation, then move approved files.
+  watch    Watch inbox folders; auto-move ready files, queue uncertain ones.
   review   Approve or reject uncertain files one by one.
   history  Show recorded batches.
   undo     Undo the most recent completed batch.
@@ -53,6 +59,8 @@ Options:
   --state <path>     State file (default: platform app-data folder)
   --review <path>    Review queue file (default: platform app-data folder)
   --all              Show completed review items too (review list only)
+  --poll-seconds <n> Watcher polling interval (default: 2)
+  --once             Run one watcher poll cycle and exit
   --include-review   Also apply review items with proposed destinations
   --json             Print the dry-run plan as JSON (scan only)
   --yes              Skip the confirmation prompt
@@ -65,6 +73,7 @@ enum Command {
     Project(ProjectOptions),
     Scan(ScanOptions),
     Apply(ApplyCommandOptions),
+    Watch(WatchOptions),
     Review(ReviewOptions),
     History(HistoryOptions),
     Undo(UndoOptions),
@@ -101,6 +110,17 @@ struct ApplyCommandOptions {
     history_path: PathBuf,
     include_review: bool,
     yes: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WatchOptions {
+    config_path: PathBuf,
+    state_path: PathBuf,
+    history_path: PathBuf,
+    review_path: PathBuf,
+    date: Option<String>,
+    poll_seconds: u64,
+    once: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -151,6 +171,7 @@ fn run(args: &[String]) -> Result<String, String> {
         Command::Project(options) => run_project(&options),
         Command::Scan(options) => run_scan(&options),
         Command::Apply(options) => run_apply(&options),
+        Command::Watch(options) => run_watch(&options),
         Command::Review(options) => run_review(&options),
         Command::History(options) => run_history(&options),
         Command::Undo(options) => run_undo(&options),
@@ -167,6 +188,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         }
         [command, rest @ ..] if command == "scan" => parse_scan_options(rest).map(Command::Scan),
         [command, rest @ ..] if command == "apply" => parse_apply_options(rest).map(Command::Apply),
+        [command, rest @ ..] if command == "watch" => parse_watch_options(rest).map(Command::Watch),
         [command, rest @ ..] if command == "review" => {
             parse_review_options(rest).map(Command::Review)
         }
@@ -291,6 +313,54 @@ fn parse_apply_options(args: &[String]) -> Result<ApplyCommandOptions, String> {
             "--yes" => options.yes = true,
             "--help" | "-h" => return Err(HELP.to_owned()),
             unknown => return Err(format!("unknown apply option: {unknown}\n\n{HELP}")),
+        }
+        index += 1;
+    }
+    Ok(options)
+}
+
+fn parse_watch_options(args: &[String]) -> Result<WatchOptions, String> {
+    let mut options = WatchOptions {
+        config_path: PathBuf::from("putaway.toml"),
+        state_path: default_state_path(),
+        history_path: default_history_path(),
+        review_path: default_review_path(),
+        date: None,
+        poll_seconds: 2,
+        once: false,
+    };
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--config" => {
+                options.config_path = PathBuf::from(next_value(args, &mut index, "--config")?);
+            }
+            "--state" => {
+                options.state_path = PathBuf::from(next_value(args, &mut index, "--state")?);
+            }
+            "--history" => {
+                options.history_path = PathBuf::from(next_value(args, &mut index, "--history")?);
+            }
+            "--review" => {
+                options.review_path = PathBuf::from(next_value(args, &mut index, "--review")?);
+            }
+            "--date" => {
+                options.date = Some(next_value(args, &mut index, "--date")?.to_owned());
+            }
+            "--poll-seconds" => {
+                let value = next_value(args, &mut index, "--poll-seconds")?;
+                options.poll_seconds = value
+                    .parse::<u64>()
+                    .map_err(|_| "--poll-seconds must be a positive whole number".to_owned())?;
+                if options.poll_seconds == 0 {
+                    return Err("--poll-seconds must be at least 1".to_owned());
+                }
+            }
+            "--once" => options.once = true,
+            "--help" | "-h" => return Err(HELP.to_owned()),
+            unknown => {
+                return Err(format!("unknown watch option: {unknown}\n\n{HELP}"));
+            }
         }
         index += 1;
     }
@@ -534,6 +604,78 @@ fn run_apply(options: &ApplyCommandOptions) -> Result<String, String> {
         options.history_path.display(),
         options.history_path.display()
     ))
+}
+
+fn run_watch(options: &WatchOptions) -> Result<String, String> {
+    let mut watcher = Watcher::new();
+    let mut announced = false;
+
+    loop {
+        let cycle = (|| -> Result<String, String> {
+            let (config, _state) = load_config(&options.config_path, &options.state_path)?;
+            if !announced {
+                println!(
+                    "Watching {} folder(s). Mode: {:?}. Active project: {}.",
+                    config.watch.folders.len(),
+                    config.mode,
+                    config.active_project.as_deref().unwrap_or("none")
+                );
+                println!(
+                    "Stable for {} second(s); polling every {} second(s). Press Ctrl+C to stop.",
+                    config.watch.stable_for_seconds, options.poll_seconds
+                );
+                announced = true;
+            }
+            let date = options.date.clone().unwrap_or_else(today_utc);
+            let report = watcher
+                .poll_once(&config, &date, &options.history_path, &options.review_path)
+                .map_err(|error| error.to_string())?;
+
+            for operation in &report.applied {
+                println!(
+                    "Moved: {} -> {}",
+                    operation.source.display(),
+                    operation.destination.display()
+                );
+            }
+            if let Some(batch_id) = &report.batch_id {
+                println!("Batch: {batch_id} (undo with: putaway undo)");
+            }
+            for item in &report.queued {
+                println!("Queued for review [{}]: {}", item.id, item.source.display());
+                if let Some(destination) = &item.destination {
+                    println!("  -> {}", destination.display());
+                }
+            }
+            if report.waiting_for_stability > 0 {
+                println!(
+                    "Waiting for {} file(s) to finish changing.",
+                    report.waiting_for_stability
+                );
+            }
+            for error in &report.scan_errors {
+                eprintln!("scan error: {}: {}", error.path.display(), error.message);
+            }
+            if let Some(error) = &report.apply_error {
+                eprintln!("could not auto-apply ready files; will retry: {error}");
+            }
+            io::stdout()
+                .flush()
+                .map_err(|error| format!("could not flush watcher output: {error}"))?;
+            Ok(String::new())
+        })();
+
+        match cycle {
+            Ok(_) if options.once => return Ok(String::new()),
+            Ok(_) => {}
+            Err(error) if options.once => return Err(error),
+            Err(error) => {
+                eprintln!("watcher error: {error}");
+                announced = false;
+            }
+        }
+        thread::sleep(Duration::from_secs(options.poll_seconds));
+    }
 }
 
 fn run_review(options: &ReviewOptions) -> Result<String, String> {
@@ -937,7 +1079,7 @@ mod tests {
 
     use super::{
         Command, ProjectAction, ProjectOptions, ReviewAction, ReviewOptions, ScanOptions,
-        date_from_days, json_string, parse_args,
+        WatchOptions, date_from_days, json_string, parse_args,
     };
     use putaway::state::default_state_path;
 
@@ -996,6 +1138,27 @@ mod tests {
                 history_path: putaway::history::default_history_path(),
                 all: false,
                 yes: true,
+            }))
+        );
+    }
+
+    #[test]
+    fn parses_watch_once() {
+        assert_eq!(
+            parse_args(&[
+                "watch".to_owned(),
+                "--poll-seconds".to_owned(),
+                "5".to_owned(),
+                "--once".to_owned(),
+            ]),
+            Ok(Command::Watch(WatchOptions {
+                config_path: PathBuf::from("putaway.toml"),
+                state_path: default_state_path(),
+                history_path: putaway::history::default_history_path(),
+                review_path: putaway::review::default_review_path(),
+                date: None,
+                poll_seconds: 5,
+                once: true,
             }))
         );
     }
