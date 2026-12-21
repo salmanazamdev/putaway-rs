@@ -29,3 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   paths without overwriting.
 - Exact duplicate detection that sends duplicate destinations to review.
 - `putaway apply`, `putaway history`, and `putaway undo` CLI commands.
+- Persistent active-project state with `putaway project list`, `current`,
+  `use`, and `clear` commands that do not rewrite TOML configuration.
+- Persistent review queue with one-by-one approval/rejection, stale-source
+  protection, and history-recorded approved moves.
+- Polling watcher with stable-file detection, automatic ready-file moves in
+  auto mode, and review queueing for uncertain files.

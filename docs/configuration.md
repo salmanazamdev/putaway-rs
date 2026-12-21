@@ -131,3 +131,35 @@ meaning of the configuration and reports all problems it finds, including:
 - category and rule folders that escape a project root.
 
 Validation does not create folders or move files.
+
+## Active project state
+
+`active_project` in TOML is the default. Running:
+
+```bash
+putaway project use video-project
+```
+
+stores an override in Putaway's app-data `state.json`; it does not rewrite the
+TOML file. The override is used by `scan`, `apply`, and `watch`.
+`putaway project clear` removes the override and returns to the TOML value.
+If the saved project is later removed from the configuration, Putaway reports
+the stale selection instead of guessing a replacement.
+
+## Watcher and review queue
+
+`putaway watch` reloads configuration and active-project state on every poll,
+so switching projects while it runs takes effect on the next cycle. Files are
+eligible only after their size and modification time remain unchanged for
+`watch.stable_for_seconds`.
+
+- In `mode = "review"`, stable confident files enter the review queue.
+- In `mode = "auto"`, ready files move through history; uncertain files,
+  review categories, and exact duplicates enter the review queue.
+- Queued files stay in place. `putaway review` approves or rejects them one
+  by one.
+- Approval fails safely if the source changed or disappeared after queueing.
+- Rejected unchanged files are not queued again after a watcher restart.
+
+State, history, and the review queue live in the platform app-data folder by
+default and can be redirected with `--state`, `--history`, and `--review`.

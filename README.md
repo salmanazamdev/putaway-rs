@@ -7,7 +7,8 @@ routes new files into the right project folders using your rules and active
 project.
 
 > Status: pre-alpha. Dry-run planning, safe apply, append-only history, exact
-> duplicate detection, and undo are implemented. Watching is next.
+> duplicate detection, undo, active-project switching, a polling watcher, and
+> a persistent review queue are implemented.
 
 ## The idea
 
@@ -42,7 +43,7 @@ wherever new files arrive.
 
 **Rules are the law. AI is only an advisor.**
 
-## Planned workflow
+## Workflow
 
 ```text
 Configure projects and folders
@@ -58,9 +59,9 @@ Apply confident matches
 Undo a batch if anything looks wrong
 ```
 
-The first usable milestone is deliberately boring: configuration parsing,
-scanning, classification, naming, and a dry-run planner that moves nothing.
-Safe apply and undo come after the decision engine is proven.
+The workflow is deliberately boring: configure projects, set the active
+project, watch inbox folders, review uncertain files, and undo any batch that
+looks wrong.
 
 ## Example configuration
 
@@ -93,6 +94,31 @@ Apply shows the complete plan and asks for confirmation before moving files.
 Review items are skipped unless `--include-review` is supplied after reading
 the plan. Every applied batch is recorded in append-only JSONL history, and
 undo restores exact original paths without overwriting anything.
+
+## Watch and review
+
+```bash
+cargo run -- project list --config examples/creator.toml
+cargo run -- project use video-project --config examples/creator.toml
+cargo run -- watch --config examples/creator.toml
+cargo run -- review
+```
+
+The watcher polls watched folders, waits for each file's size and modification
+time to stay unchanged for `stable_for_seconds`, then plans the stable files.
+In `mode = "auto"`, ready files move through recorded history. In
+`mode = "review"`, confident files are queued instead of moving. Uncertain
+files, review categories, and exact duplicates always enter the persistent
+review queue and stay where they are until approved or rejected.
+
+`putaway review` asks about pending files one by one. Approval re-checks that
+the source file has not changed since queueing, moves it without overwriting,
+and records the batch so `putaway undo` can reverse it. Rejection leaves the
+file alone and prevents the same unchanged file from being queued again.
+
+The active project selected with `project use` is stored in Putaway's app-data
+state file, not rewritten into your TOML configuration. `project clear`
+returns control to the configuration's `active_project` value.
 
 ## Development
 

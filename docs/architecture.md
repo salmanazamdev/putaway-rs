@@ -11,15 +11,15 @@ src/
   lib.rs          Public library surface
   main.rs         Command-line entry point
   config.rs       Configuration models, parsing, and validation
-  model.rs        Projects, categories, files, suggestions, and plans
   scanner.rs      File metadata collection
   classifier.rs   Deterministic classification and reasons
   naming.rs       Deterministic filename rendering
   planner.rs      Dry-run batch construction
   executor.rs     The only layer allowed to move files
   history.rs      Applied batches and undo
-  watcher.rs      Watched-folder events and file-stability checks
-  review.rs       Uncertain files awaiting a human decision
+  state.rs        Persistent active-project selection
+  watcher.rs      Polling watcher and file-stability checks
+  review.rs       Persistent queue for uncertain files
 ```
 
 ## Decision flow
@@ -50,8 +50,18 @@ state and collect user intent.
    and category rules.
 6. Score confidence and explain every decision with reasons.
 
-Uncertain files are not moved. They remain in place and enter a logical
-review queue.
+Uncertain files are not moved. They remain in place and enter a persistent
+review queue. Approval re-checks the source signature before the executor
+moves the file through recorded history.
+
+The watcher uses polling rather than operating-system notifications. Polling
+behaves consistently across Windows, macOS, and Linux and recovers naturally
+from missed events. A file becomes eligible only after its size and
+modification time remain unchanged for `stable_for_seconds`.
+
+The active project selected through the CLI is stored separately from TOML
+configuration, so switching projects cannot rewrite user comments or
+formatting.
 
 ## Extension boundary
 
@@ -97,7 +107,8 @@ paths or one operating system's directory layout.
    planner, and CLI scan output. Moves nothing.
 2. **Safe execution (implemented):** apply without overwriting, append-only
    JSONL history, exact duplicate handling, and undo.
-3. **Watcher and review:** stable-file detection, active-project switching,
-   review queue, and rule learning from repeated corrections.
+3. **Watcher and review (implemented):** polling watcher, stable-file
+   detection, active-project switching, and persistent review queue. Rule
+   learning from repeated corrections remains future work.
 4. **Usability:** presets, documentation, installers, and a small tray or
    menu-bar interface.
