@@ -37,8 +37,10 @@ product boundary; any folder where new working files arrive can be watched.
 without a leading dot. `stable_for_seconds` is how long a file must remain
 unchanged before Putaway considers it.
 
-Path expansion for `~` and platform variables will be handled by the scanner
-layer; configuration values are stored as written.
+The scanner expands a leading `~` and environment references written as
+`%NAME%`, `$NAME`, or `${NAME}`. Configuration values themselves are stored
+as written. Only files directly inside a watched folder are scanned; nested
+folders are not treated as inboxes.
 
 ## Naming
 

@@ -6,8 +6,8 @@ Putaway is a local-first, cross-platform Rust file organizer that renames and
 routes new files into the right project folders using your rules and active
 project.
 
-> Status: pre-alpha. The dry-run engine is under construction, and Putaway does
-> not move files yet.
+> Status: pre-alpha. Configuration, scanning, and naming are implemented; the
+> classifier and dry-run planner are next. Putaway does not move files yet.
 
 ## The idea
 

@@ -14,3 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Architecture, safety invariants, and initial architecture decision records.
 - TOML configuration models, strict parsing, and validation for duplicate IDs,
   broken references, naming templates, and unsafe relative folders.
+- Watched-folder scanner with path expansion, deterministic ordering, skipped
+  entry reporting, and read-error collection.
+- Deterministic slug generation, naming-template rendering, and numbered
+  collision names.

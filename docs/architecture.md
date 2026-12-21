@@ -4,7 +4,7 @@ Putaway starts as one Rust package with a library and a CLI. Module
 boundaries matter from the beginning, but splitting the project into many
 crates before the core is proven would slow development down.
 
-## Planned modules
+## Modules
 
 ```text
 src/
