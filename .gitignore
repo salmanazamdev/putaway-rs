@@ -1,0 +1,17 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# Local Putaway configuration can contain private paths and project names.
+putaway.toml
+*.local.toml
+
+# Local environment and editor files
+.env
+.idea/
+.vscode/
+
+# Operating-system files
+.DS_Store
+Thumbs.db
+Desktop.ini

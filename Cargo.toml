@@ -1,0 +1,28 @@
+[package]
+name = "putaway"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Files in. Projects sorted. A local-first Rust file organizer that routes new files into project folders using your rules and active project."
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/salmanazamdev/putaway-rs"
+readme = "README.md"
+keywords = ["file-organizer", "productivity", "automation", "local-first", "cli"]
+categories = ["command-line-utilities", "filesystem"]
+publish = false
+
+[lib]
+name = "putaway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "putaway"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"
