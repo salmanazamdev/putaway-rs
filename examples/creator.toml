@@ -24,15 +24,11 @@ name = "Video Project"
 root = "~/Projects/video-project"
 keywords = ["video-project", "thumbnail", "voiceover"]
 
+# Keys are category IDs; values are folders inside this project.
 [projects.folders]
-assets = "assets"
-evidence = "evidence"
-thumbnails = "thumbnails"
-scripts = "scripts"
-voiceover = "voiceover"
-music = "music"
-exports = "exports"
-references = "references"
+screenshot = "evidence"
+image = "assets"
+audio = "voiceover"
 
 [[projects]]
 id = "personal-finance"
@@ -41,9 +37,7 @@ root = "~/Documents/personal-finance"
 keywords = ["invoice", "receipt", "statement"]
 
 [projects.folders]
-documents = "documents"
-receipts = "receipts"
-statements = "statements"
+document = "documents"
 
 [[categories]]
 id = "screenshot"

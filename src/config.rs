@@ -4,9 +4,9 @@
 //! work. Parsing and validation are layered on top of the models so the
 //! planner can rely on a small, explicit configuration shape.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -84,6 +84,243 @@ impl Config {
     pub fn from_toml_str(input: &str) -> Result<Self, ParseError> {
         toml::from_str(input).map_err(ParseError)
     }
+
+    /// Checks the configuration for broken references and unsafe values.
+    ///
+    /// Validation collects every problem it can find instead of stopping at
+    /// the first one, so a user can fix a configuration in one pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError`] containing all detected issues.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        let mut issues = Vec::new();
+
+        if self.version != CURRENT_VERSION {
+            issues.push(format!(
+                "unsupported config version {}; expected {CURRENT_VERSION}",
+                self.version
+            ));
+        }
+
+        if self.watch.folders.is_empty() {
+            issues.push("watch.folders must contain at least one folder".to_owned());
+        }
+        check_duplicates(
+            &mut issues,
+            "watch folder",
+            self.watch
+                .folders
+                .iter()
+                .map(|folder| folder.to_string_lossy().into_owned()),
+        );
+        for (index, folder) in self.watch.folders.iter().enumerate() {
+            if folder.as_os_str().is_empty() {
+                issues.push(format!("watch.folders[{index}] must not be empty"));
+            }
+        }
+        check_extensions(
+            &mut issues,
+            "watch.ignore_extensions",
+            &self.watch.ignore_extensions,
+        );
+        validate_naming_template(&self.naming.template, &mut issues);
+
+        if self.projects.is_empty() {
+            issues.push("at least one project is required".to_owned());
+        }
+        if self.categories.is_empty() {
+            issues.push("at least one category is required".to_owned());
+        }
+
+        let category_ids: BTreeSet<&str> = self
+            .categories
+            .iter()
+            .map(|category| category.id.as_str())
+            .collect();
+        let project_ids: BTreeSet<&str> = self
+            .projects
+            .iter()
+            .map(|project| project.id.as_str())
+            .collect();
+
+        self.validate_projects(&category_ids, &mut issues);
+        self.validate_categories(&mut issues);
+
+        if let Some(active_project) = &self.active_project {
+            if !project_ids.contains(active_project.as_str()) {
+                issues.push(format!(
+                    "active_project references unknown project {active_project:?}"
+                ));
+            }
+        }
+
+        self.validate_rules(&project_ids, &category_ids, &mut issues);
+
+        if issues.is_empty() {
+            Ok(())
+        } else {
+            Err(ValidationError { issues })
+        }
+    }
+
+    fn validate_projects(&self, category_ids: &BTreeSet<&str>, issues: &mut Vec<String>) {
+        check_duplicates(
+            issues,
+            "project id",
+            self.projects.iter().map(|project| project.id.clone()),
+        );
+        for project in &self.projects {
+            if !is_valid_id(&project.id) {
+                issues.push(format!(
+                    "project id {:?} must use lowercase letters, numbers, and single hyphens",
+                    project.id
+                ));
+            }
+            if project.name.trim().is_empty() {
+                issues.push(format!("project {:?} must have a name", project.id));
+            }
+            if let Some(slug) = &project.slug {
+                if !is_valid_id(slug) {
+                    issues.push(format!(
+                        "project {:?} slug {:?} must use lowercase letters, numbers, and single hyphens",
+                        project.id, slug
+                    ));
+                }
+            }
+            if project.root.as_os_str().is_empty() {
+                issues.push(format!("project {:?} root must not be empty", project.id));
+            }
+            check_nonempty_unique(
+                issues,
+                &format!("project {:?} keywords", project.id),
+                &project.keywords,
+            );
+            for (category_id, folder) in &project.folders {
+                if !category_ids.contains(category_id.as_str()) {
+                    issues.push(format!(
+                        "project {:?} folder override references unknown category {:?}",
+                        project.id, category_id
+                    ));
+                }
+                check_relative_folder(
+                    issues,
+                    &format!(
+                        "project {:?} folder override for category {:?}",
+                        project.id, category_id
+                    ),
+                    folder,
+                );
+            }
+        }
+    }
+
+    fn validate_categories(&self, issues: &mut Vec<String>) {
+        check_duplicates(
+            issues,
+            "category id",
+            self.categories.iter().map(|category| category.id.clone()),
+        );
+        for category in &self.categories {
+            if !is_valid_id(&category.id) {
+                issues.push(format!(
+                    "category id {:?} must use lowercase letters, numbers, and single hyphens",
+                    category.id
+                ));
+            }
+            check_relative_folder(
+                issues,
+                &format!("category {:?} folder", category.id),
+                &category.folder,
+            );
+            check_extensions(
+                issues,
+                &format!("category {:?} extensions", category.id),
+                &category.extensions,
+            );
+            check_nonempty_unique(
+                issues,
+                &format!("category {:?} keywords", category.id),
+                &category.keywords,
+            );
+            check_nonempty_unique(
+                issues,
+                &format!("category {:?} source_folder_contains", category.id),
+                &category.source_folder_contains,
+            );
+            if category.exact_width == Some(0) {
+                issues.push(format!(
+                    "category {:?} exact_width must be greater than zero",
+                    category.id
+                ));
+            }
+            if category.exact_height == Some(0) {
+                issues.push(format!(
+                    "category {:?} exact_height must be greater than zero",
+                    category.id
+                ));
+            }
+            if category.require_keyword && category.keywords.is_empty() {
+                issues.push(format!(
+                    "category {:?} requires a keyword but defines no keywords",
+                    category.id
+                ));
+            }
+        }
+    }
+
+    fn validate_rules(
+        &self,
+        project_ids: &BTreeSet<&str>,
+        category_ids: &BTreeSet<&str>,
+        issues: &mut Vec<String>,
+    ) {
+        check_duplicates(
+            issues,
+            "rule name",
+            self.rules.iter().map(|rule| rule.name.clone()),
+        );
+        for rule in &self.rules {
+            if rule.name.trim().is_empty() {
+                issues.push("rule name must not be empty".to_owned());
+            }
+            if rule.filename_contains.is_empty() && rule.extensions.is_empty() {
+                issues.push(format!(
+                    "rule {:?} must match by filename_contains, extensions, or both",
+                    rule.name
+                ));
+            }
+            check_nonempty_unique(
+                issues,
+                &format!("rule {:?} filename_contains", rule.name),
+                &rule.filename_contains,
+            );
+            check_extensions(
+                issues,
+                &format!("rule {:?} extensions", rule.name),
+                &rule.extensions,
+            );
+            if let Some(project) = &rule.project {
+                if !project_ids.contains(project.as_str()) {
+                    issues.push(format!(
+                        "rule {:?} references unknown project {project:?}",
+                        rule.name
+                    ));
+                }
+            }
+            if let Some(category) = &rule.category {
+                if !category_ids.contains(category.as_str()) {
+                    issues.push(format!(
+                        "rule {:?} references unknown category {category:?}",
+                        rule.name
+                    ));
+                }
+            }
+            if let Some(folder) = &rule.folder {
+                check_relative_folder(issues, &format!("rule {:?} folder", rule.name), folder);
+            }
+        }
+    }
 }
 
 /// An error produced while parsing TOML configuration.
@@ -99,6 +336,151 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
+    }
+}
+
+/// All semantic problems found in a configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    issues: Vec<String>,
+}
+
+impl ValidationError {
+    /// Returns every validation issue in a stable order.
+    #[must_use]
+    pub fn issues(&self) -> &[String] {
+        &self.issues
+    }
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(formatter, "invalid Putaway configuration:")?;
+        for issue in &self.issues {
+            writeln!(formatter, "- {issue}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ValidationError {}
+
+fn is_valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value.ends_with('-')
+        && !value.contains("--")
+        && value.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '-'
+        })
+}
+
+fn check_duplicates(
+    issues: &mut Vec<String>,
+    label: &str,
+    values: impl IntoIterator<Item = String>,
+) {
+    let mut seen = BTreeSet::new();
+    let mut reported = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value.clone()) && reported.insert(value.clone()) {
+            issues.push(format!("duplicate {label}: {value:?}"));
+        }
+    }
+}
+
+fn check_nonempty_unique(issues: &mut Vec<String>, label: &str, values: &[String]) {
+    for value in values {
+        if value.trim().is_empty() {
+            issues.push(format!("{label} must not contain empty values"));
+            break;
+        }
+    }
+    check_duplicates(
+        issues,
+        &format!("{label} value"),
+        values.iter().map(|value| value.to_lowercase()),
+    );
+}
+
+fn check_extensions(issues: &mut Vec<String>, label: &str, extensions: &[String]) {
+    for extension in extensions {
+        if extension.is_empty()
+            || extension.starts_with('.')
+            || extension
+                .chars()
+                .any(|character| character.is_whitespace() || character == '/' || character == '\\')
+        {
+            issues.push(format!(
+                "{label} contains invalid extension {extension:?}; use values like \"png\", without a leading dot"
+            ));
+        }
+    }
+    check_duplicates(
+        issues,
+        &format!("{label} value"),
+        extensions.iter().map(|value| value.to_lowercase()),
+    );
+}
+
+fn check_relative_folder(issues: &mut Vec<String>, label: &str, folder: &Path) {
+    let text = folder.to_string_lossy();
+    let has_windows_drive = text.as_bytes().get(1) == Some(&b':');
+    let escapes_root = folder.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) || text.split(['/', '\\']).any(|part| part == "..");
+
+    if folder.as_os_str().is_empty() || folder.is_absolute() || has_windows_drive || escapes_root {
+        issues.push(format!(
+            "{label} must be a non-empty relative folder inside the project root: {}",
+            folder.display()
+        ));
+    }
+}
+
+fn validate_naming_template(template: &str, issues: &mut Vec<String>) {
+    if template.trim().is_empty() {
+        issues.push("naming.template must not be empty".to_owned());
+        return;
+    }
+
+    let allowed = [
+        "date",
+        "project",
+        "project_slug",
+        "category",
+        "slug",
+        "seq",
+        "ext",
+    ];
+    let mut rest = template;
+    let mut variables = Vec::new();
+    while let Some(open) = rest.find('{') {
+        let after_open = &rest[open + 1..];
+        let Some(close) = after_open.find('}') else {
+            issues.push("naming.template contains an unclosed variable".to_owned());
+            return;
+        };
+        let variable = &after_open[..close];
+        if !allowed.contains(&variable) {
+            issues.push(format!(
+                "naming.template contains unknown variable {{{variable}}}"
+            ));
+        }
+        variables.push(variable);
+        rest = &after_open[close + 1..];
+    }
+    if rest.contains('}') {
+        issues.push("naming.template contains an unmatched closing brace".to_owned());
+    }
+    if !variables.contains(&"slug") {
+        issues.push("naming.template must contain {slug}".to_owned());
+    }
+    if !variables.contains(&"ext") {
+        issues.push("naming.template must contain {ext}".to_owned());
     }
 }
 
@@ -345,6 +727,65 @@ mod tests {
             config.rules[0].folder.as_deref(),
             Some(std::path::Path::new("receipts"))
         );
+    }
+
+    #[test]
+    fn public_example_is_valid() {
+        let config = Config::from_toml_str(include_str!("../examples/creator.toml"))
+            .expect("public example should parse");
+
+        config.validate().expect("public example should validate");
+    }
+
+    #[test]
+    fn validation_collects_multiple_issues() {
+        let config = Config::from_toml_str(
+            r#"
+            version = 99
+            active_project = "missing"
+
+            [watch]
+            folders = ["~/Downloads"]
+
+            [naming]
+            template = "{unknown}.txt"
+
+            [[projects]]
+            id = "Video Project"
+            name = ""
+            root = "~/Projects/video"
+
+            [projects.folders]
+            missing-category = "../outside"
+
+            [[projects]]
+            id = "Video Project"
+            name = "Duplicate"
+            root = "~/Projects/duplicate"
+
+            [[categories]]
+            id = "image"
+            folder = "/absolute"
+            extensions = [".png", "png", "PNG"]
+
+            [[rules]]
+            name = "Broken"
+            project = "missing"
+            category = "missing"
+            "#,
+        )
+        .expect("broken references should still parse");
+        let error = config
+            .validate()
+            .expect_err("broken configuration should not validate");
+        let message = error.to_string();
+
+        assert!(error.issues().len() >= 10, "{message}");
+        assert!(message.contains("unsupported config version 99"));
+        assert!(message.contains("duplicate project id"));
+        assert!(message.contains("unknown category"));
+        assert!(message.contains("unknown project"));
+        assert!(message.contains("naming.template"));
     }
 
     #[test]
